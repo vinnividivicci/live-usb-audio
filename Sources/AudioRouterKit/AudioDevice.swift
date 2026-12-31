@@ -70,6 +70,17 @@ public struct AudioDeviceInfo: Identifiable, Hashable, Sendable {
     }
 }
 
+extension AudioDeviceInfo {
+    /// Synthetic description of a device that is not attached (tests).
+    public init(name: String, manufacturer: String = "", transport: TransportKind, inputs: Int, outputs: Int) {
+        self.init(id: 0, uid: name, name: name, manufacturer: manufacturer, transport: transport,
+                  inputChannels: inputs, outputChannels: outputs, inputChannelNames: [], outputChannelNames: [],
+                  nominalSampleRate: 48000, availableSampleRates: [48000], bufferFrameSize: 512, bufferFrameSizeRange: nil,
+                  isAlive: true, isRunningSomewhere: false, hogModePID: -1, clockDomain: 0,
+                  inputLatencyFrames: 0, outputLatencyFrames: 0, inputSafetyOffset: 0, outputSafetyOffset: 0)
+    }
+}
+
 public enum DeviceEnumerator {
     public static func allDeviceIDs() -> [AudioObjectID] {
         getArray(AudioObjectID(kAudioObjectSystemObject), address(kAudioHardwarePropertyDevices), AudioObjectID(0))
@@ -81,7 +92,7 @@ public enum DeviceEnumerator {
     }
 
     public static func info(for id: AudioObjectID) -> AudioDeviceInfo? {
-        guard let uid = getString(id, address(kAudioDevicePropertyDeviceUID)) else { return nil }
+        guard let uid = getString(id, address(kAudioDevicePropertyDeviceUID)), !uid.hasPrefix(SongListener.uidPrefix) else { return nil }
         let name = getString(id, address(kAudioObjectPropertyName)) ?? "Unknown Device"
         let manufacturer = getString(id, address(kAudioObjectPropertyManufacturer)) ?? ""
         let transport = TransportKind(getScalar(id, address(kAudioDevicePropertyTransportType), UInt32(0)) ?? 0)
@@ -144,6 +155,11 @@ public enum DeviceEnumerator {
         getScalar(AudioObjectID(kAudioObjectSystemObject),
                   address(input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice),
                   AudioObjectID(0))
+    }
+
+    /// Make a device the one macOS plays to (what the Sound settings / menu do).
+    public static func setDefaultOutput(_ id: AudioObjectID) -> Bool {
+        setScalar(AudioObjectID(kAudioObjectSystemObject), address(kAudioHardwarePropertyDefaultOutputDevice), id) == noErr
     }
 
     /// Request a nominal sample rate and wait (briefly) for the device to apply it.

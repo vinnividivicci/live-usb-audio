@@ -24,7 +24,7 @@ struct AudioRouterLiteApp: App {
     var body: some Scene {
         // Single main window; state restoration disabled so a crash/force-quit can never
         // leave the app relaunching with no window.
-        Window("Audio Router Lite", id: "main") {
+        Window("Live USB Audio", id: "main") {
             ContentView()
                 .environment(model)
                 .frame(minWidth: 980, minHeight: 640)

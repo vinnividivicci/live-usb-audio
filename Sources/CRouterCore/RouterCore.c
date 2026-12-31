@@ -1,3 +1,5 @@
+// Based on Audio Router Lite, Copyright (c) 2026 Rexcain, GPL-3.0-or-later.
+// Modified 2026-12-30 for Live USB Audio: adaptive margin, skipped-cycle detection, round-trip probe.
 #include "RouterCore.h"
 
 #include <Accelerate/Accelerate.h>
@@ -219,6 +221,170 @@ int64_t ar_resample_offline(int channels, double step, int halfTaps, const float
 
 enum { AR_PRIMING = 0, AR_RUNNING = 1 };
 
+// ---------------------------------------------------------------------------
+// Voice chain
+// ---------------------------------------------------------------------------
+#define AR_V_FFT_LOG2 10
+#define AR_V_FFT (1 << AR_V_FFT_LOG2)
+#define AR_V_THRESHOLD 0.0158f  // compressor threshold as power: -18 dBFS
+#define AR_V_MAKEUP 1.413f      // +3 dB
+#define AR_V_CEILING 0.84f      // limiter: -1.5 dBFS, leaves the music some room
+#define AR_V_GATE_FLOOR 0.25f   // -12 dB between phrases
+#define AR_V_MAX_BACKOFF 30.0f
+#define AR_V_SCOPE 8192
+
+typedef struct {
+    _Atomic int on, changed;
+    _Atomic float gain, gate;
+    _Atomic float backoffDB;
+    _Atomic double sumSquares;
+    _Atomic int64_t sumFrames;
+    // output thread only
+    double hb0, hb1, hb2, ha1, ha2;
+    double z1[AR_MAX_BUS_CHANNELS], z2[AR_MAX_BUS_CHANNELS];
+    float kFast, kGateClose, kRms, kLimRelease, kEnv;
+    float g, gateEnv, gateGain, rms2, limiter, limitedFor;
+    double rate;
+    FFTSetup fft;
+    float window[AR_V_FFT], hist[AR_V_FFT], work[AR_V_FFT], re[AR_V_FFT / 2], im[AR_V_FFT / 2];
+    int histFill, howlBin, howlFrames;
+    _Atomic float scopeBefore[AR_V_SCOPE], scopeAfter[AR_V_SCOPE];
+    _Atomic int64_t scopePos;
+    ARVoiceFX *fx;
+    float fxLimiter;
+} ARVoice;
+
+static void ar_voice_init(ARVoice *v, double rate) {
+    const double w = 2.0 * M_PI * 90.0 / rate, al = sin(w) / (2.0 * 0.7071), c = cos(w), a0 = 1.0 + al;
+    v->hb0 = v->hb2 = (1.0 + c) / 2.0 / a0;
+    v->hb1 = -(1.0 + c) / a0;
+    v->ha1 = -2.0 * c / a0;
+    v->ha2 = (1.0 - al) / a0;
+    v->rate = rate;
+    v->kFast = (float)(1.0 - exp(-1.0 / (0.002 * rate)));
+    v->kGateClose = (float)(1.0 - exp(-1.0 / (0.15 * rate)));
+    v->kEnv = (float)exp(-1.0 / (0.15 * rate));
+    v->kRms = (float)(1.0 - exp(-1.0 / (0.010 * rate)));
+    v->kLimRelease = (float)(1.0 - exp(-1.0 / (0.080 * rate)));
+    v->limiter = v->fxLimiter = 1.0f;
+    v->fx = ar_fx_create(rate);
+    v->gateGain = AR_V_GATE_FLOOR;
+    v->fft = vDSP_create_fftsetup(AR_V_FFT_LOG2, kFFTRadix2);
+    vDSP_hann_window(v->window, AR_V_FFT, vDSP_HANN_NORM);
+}
+
+static void ar_voice_backoff(ARVoice *v) {
+    const float now = atomic_load_explicit(&v->backoffDB, memory_order_relaxed);
+    atomic_store_explicit(&v->backoffDB, fminf(now + 3.0f, AR_V_MAX_BACKOFF), memory_order_relaxed);
+}
+
+/// Feedback is a steady pure tone; a voice has overtones and moves. Runs every AR_V_FFT frames.
+static void ar_voice_detect_howl(ARVoice *v) {
+    float level = 0.0f;
+    vDSP_rmsqv(v->hist, 1, &level, AR_V_FFT);
+    int howl = 0, peak = 0;
+    if (level > 0.01f) {  // -40 dBFS
+        vDSP_vmul(v->hist, 1, v->window, 1, v->work, 1, AR_V_FFT);
+        DSPSplitComplex sc = { v->re, v->im };
+        vDSP_ctoz((const DSPComplex *)v->work, 2, &sc, 1, AR_V_FFT / 2);
+        vDSP_fft_zrip(v->fft, &sc, 1, AR_V_FFT_LOG2, FFT_FORWARD);
+        v->re[0] = 0.0f; v->im[0] = 0.0f;
+        double total = 0.0, best = 0.0;
+        for (int i = 1; i < AR_V_FFT / 2; i++) {
+            const double p = (double)v->re[i] * v->re[i] + (double)v->im[i] * v->im[i];
+            total += p;
+            if (p > best) { best = p; peak = i; }
+        }
+        double tone = 0.0;
+        for (int i = peak - 2; i <= peak + 2; i++)
+            if (i > 0 && i < AR_V_FFT / 2) tone += (double)v->re[i] * v->re[i] + (double)v->im[i] * v->im[i];
+        howl = tone > 0.995 * total;
+    }
+    if (howl && (v->howlFrames == 0 || abs(peak - v->howlBin) <= 1)) {
+        v->howlBin = peak;
+        // First reaction after ~0.6 s of pure tone, then every ~0.15 s while it lasts.
+        if (++v->howlFrames >= (int)(0.6 * v->rate / AR_V_FFT)) {
+            ar_voice_backoff(v);
+            v->howlFrames -= (int)(0.15 * v->rate / AR_V_FFT);
+        }
+    } else {
+        v->howlFrames = 0;
+    }
+}
+
+static void ar_voice_process(ARVoice *v, float *const *bus, int channels, int frames) {
+    if (!atomic_load_explicit(&v->on, memory_order_relaxed)) return;
+    if (atomic_exchange_explicit(&v->changed, 0, memory_order_relaxed)) {
+        atomic_store_explicit(&v->backoffDB, 0.0f, memory_order_relaxed);
+        v->howlFrames = 0;
+        v->limitedFor = 0.0f;
+    }
+    const float gate = atomic_load_explicit(&v->gate, memory_order_relaxed);
+    const float target = atomic_load_explicit(&v->gain, memory_order_relaxed)
+        * powf(10.0f, -atomic_load_explicit(&v->backoffDB, memory_order_relaxed) / 20.0f);
+    double sum = 0.0;
+    float worst = 1.0f;
+    int64_t scope = atomic_load_explicit(&v->scopePos, memory_order_relaxed);
+    for (int i = 0; i < frames; i++) {
+        float peak = 0.0f, power = 0.0f;
+        for (int c = 0; c < channels; c++) {
+            double x = bus[c][i];
+            if (!isfinite(x)) x = 0.0;
+            const double y = v->hb0 * x + v->z1[c];
+            v->z1[c] = v->hb1 * x - v->ha1 * y + v->z2[c];
+            v->z2[c] = v->hb2 * x - v->ha2 * y;
+            bus[c][i] = (float)y;
+            peak = ar_fmaxf(peak, fabsf((float)y));
+            power = ar_fmaxf(power, (float)(y * y));
+        }
+        sum += power;
+        v->gateEnv = ar_fmaxf(peak, v->gateEnv * v->kEnv);
+        const int open = v->gateEnv >= gate;
+        v->gateGain += (open ? v->kFast : v->kGateClose) * ((open ? 1.0f : AR_V_GATE_FLOOR) - v->gateGain);
+        v->g += v->kFast * (target - v->g);
+        const float g = v->g * v->gateGain;
+        v->rms2 += v->kRms * (power * g * g - v->rms2);
+        // 3:1 above the threshold.
+        const float comp = v->rms2 > AR_V_THRESHOLD ? powf(v->rms2 / AR_V_THRESHOLD, -1.0f / 3.0f) : 1.0f;
+        const float pre = g * comp * AR_V_MAKEUP;
+        // Instant attack: never above the ceiling, and no look-ahead delay.
+        const float need = peak * pre > AR_V_CEILING ? AR_V_CEILING / (peak * pre) : 1.0f;
+        v->limiter = need < v->limiter ? need : v->limiter + v->kLimRelease * (1.0f - v->limiter);
+        if (v->limiter > need) v->limiter = need;
+        worst = fminf(worst, v->limiter);
+        const float all = pre * v->limiter;
+        atomic_store_explicit(&v->scopeBefore[(scope + i) & (AR_V_SCOPE - 1)], bus[0][i], memory_order_relaxed);
+        for (int c = 0; c < channels; c++) bus[c][i] *= all;
+    }
+    // Effects are mono: all channels get the same treated voice.
+    if (v->fx) {
+        for (int c = 1; c < channels; c++) for (int i = 0; i < frames; i++) bus[0][i] += bus[c][i];
+        ar_fx_process(v->fx, bus[0], frames);
+        for (int i = 0; i < frames; i++) {  // reverb and extra voices add up: same ceiling again
+            const float a = fabsf(bus[0][i]), need = a > AR_V_CEILING ? AR_V_CEILING / a : 1.0f;
+            v->fxLimiter = need < v->fxLimiter ? need : v->fxLimiter + v->kLimRelease * (1.0f - v->fxLimiter);
+            if (v->fxLimiter > need) v->fxLimiter = need;
+            bus[0][i] *= v->fxLimiter;
+        }
+        for (int c = 1; c < channels; c++) memcpy(bus[c], bus[0], sizeof(float) * (size_t)frames);
+    }
+    for (int i = 0; i < frames; i++) {
+        atomic_store_explicit(&v->scopeAfter[scope++ & (AR_V_SCOPE - 1)], bus[0][i], memory_order_relaxed);
+        v->hist[v->histFill++] = bus[0][i];
+        if (v->histFill == AR_V_FFT) { v->histFill = 0; ar_voice_detect_howl(v); }
+    }
+    atomic_store_explicit(&v->scopePos, scope, memory_order_release);
+    // Boost far too high for this voice (or distorted feedback): > 6 dB of limiting for a whole second.
+    if (worst < 0.5f) {
+        v->limitedFor += (float)(frames / v->rate);
+        if (v->limitedFor > 1.0f) { ar_voice_backoff(v); v->limitedFor = 0.5f; }
+    } else {
+        v->limitedFor = 0.0f;
+    }
+    atomic_fetch_add_explicit(&v->sumFrames, frames, memory_order_relaxed);
+    atomic_store_explicit(&v->sumSquares, atomic_load_explicit(&v->sumSquares, memory_order_relaxed) + sum, memory_order_relaxed);
+}
+
 struct ARBridge {
     ARBridgeConfig cfg;
     int32_t src[AR_MAX_BUS_CHANNELS];
@@ -245,14 +411,16 @@ struct ARBridge {
     double runTime;
     double omega;
     int everLocked;
+    double margin;      // seconds, grows when adaptive
     double target;      // in "estimate" units: ring avail + in-flight + resampler lookahead
     double primeLevel;  // ring avail needed to start
     double resyncAbove;
     double tonePhase;
     _Atomic int testTone;
+    ARVoice voice;
 
     _Atomic int64_t underruns, overruns, resyncs, framesWritten, framesRead;
-    _Atomic double statFill, statCorr;
+    _Atomic double statFill, statCorr, statTarget, statMargin;
     _Atomic int statState;
 };
 
@@ -260,6 +428,23 @@ static int64_t ar_next_pow2(int64_t v) {
     int64_t p = 1;
     while (p < v) p <<= 1;
     return p;
+}
+
+/// Derives the buffer levels from the current margin (creation, then output thread only).
+static void ar_bridge_update_target(ARBridge *b) {
+    const double inBuf = b->cfg.inBufferFrames;
+    const double outBufIn = b->cfg.outBufferFrames * b->nominalStep;
+    b->target = outBufIn + inBuf + b->margin * b->cfg.inRate + b->ht;
+    b->primeLevel = b->target;
+    b->resyncAbove = b->target + fmax(4.0 * (inBuf + outBufIn), 0.08 * b->cfg.inRate);
+    atomic_store_explicit(&b->statTarget, b->target, memory_order_relaxed);
+    atomic_store_explicit(&b->statMargin, b->margin, memory_order_relaxed);
+}
+
+static void ar_bridge_adapt(ARBridge *b) {
+    if (b->cfg.adaptStepSeconds <= 0 || b->margin >= b->cfg.adaptMaxSeconds) return;
+    b->margin = fmin(b->margin + b->cfg.adaptStepSeconds, b->cfg.adaptMaxSeconds);
+    ar_bridge_update_target(b);
 }
 
 ARBridge *ar_bridge_create(const ARBridgeConfig *cfg, const int32_t *sourceChannels) {
@@ -276,6 +461,7 @@ ARBridge *ar_bridge_create(const ARBridgeConfig *cfg, const int32_t *sourceChann
     if (b->cfg.outBufferFrames < 1) b->cfg.outBufferFrames = 512;
     if (b->cfg.maxCorrectionPPM <= 0) b->cfg.maxCorrectionPPM = 2000;
     if (b->cfg.halfTaps < 8) b->cfg.halfTaps = 8;
+    if (b->cfg.acquireOmega <= 0) b->cfg.acquireOmega = AR_OMEGA_FAST;
 
     b->nominalStep = cfg->inRate / cfg->outRate;
     b->bypass = (cfg->lockedClocks && cfg->inRate == cfg->outRate) ? 1 : 0;
@@ -285,14 +471,11 @@ ARBridge *ar_bridge_create(const ARBridgeConfig *cfg, const int32_t *sourceChann
         b->ht = ar_resampler_half_taps(b->rs);
     }
 
-    const double inBuf = b->cfg.inBufferFrames;
-    const double outBufIn = b->cfg.outBufferFrames * b->nominalStep;
-    const double base = outBufIn + inBuf + b->cfg.marginSeconds * cfg->inRate;
-    b->target = base + b->ht;
-    b->primeLevel = base + b->ht;
-    b->resyncAbove = b->target + fmax(4.0 * (inBuf + outBufIn), 0.08 * cfg->inRate);
+    b->margin = b->cfg.marginSeconds;
+    ar_bridge_update_target(b);
 
-    int64_t needCap = (int64_t)(b->resyncAbove * 2 + b->cfg.inMaxFrames * 4 + b->cfg.outMaxFrames * 4 * b->nominalStep);
+    const double growth = fmax(0.0, b->cfg.adaptMaxSeconds - b->margin) * cfg->inRate;
+    int64_t needCap = (int64_t)((b->resyncAbove + growth) * 2 + b->cfg.inMaxFrames * 4 + b->cfg.outMaxFrames * 4 * b->nominalStep);
     if (needCap < 16384) needCap = 16384;
     b->cap = ar_next_pow2(needCap);
     b->mask = b->cap - 1;
@@ -304,6 +487,7 @@ ARBridge *ar_bridge_create(const ARBridgeConfig *cfg, const int32_t *sourceChann
     atomic_init(&b->readPos, 0);
     atomic_init(&b->lastWriteTime, 0.0);
     atomic_init(&b->testTone, 0);
+    ar_voice_init(&b->voice, cfg->outRate);
     b->state = AR_PRIMING;
     b->filtered = b->target;
     return b;
@@ -312,9 +496,45 @@ ARBridge *ar_bridge_create(const ARBridgeConfig *cfg, const int32_t *sourceChann
 void ar_bridge_destroy(ARBridge *b) {
     if (!b) return;
     ar_resampler_destroy(b->rs);
+    ar_fx_destroy(b->voice.fx);
+    if (b->voice.fft) vDSP_destroy_fftsetup(b->voice.fft);
     free(b->ringMem);
     free(b);
 }
+
+ARVoiceFX *ar_bridge_fx(const ARBridge *b) { return b->voice.fx; }
+
+void ar_bridge_set_voice(ARBridge *b, int enabled, float gain, float gate) {
+    ARVoice *v = &b->voice;
+    if (!isfinite(gain) || gain < 0.0f) gain = 0.0f;
+    if (!isfinite(gate) || gate < 0.0f) gate = 0.0f;
+    if (atomic_load(&v->on) == (enabled ? 1 : 0) && atomic_load(&v->gain) == gain && atomic_load(&v->gate) == gate) return;
+    atomic_store(&v->gain, gain);
+    atomic_store(&v->gate, gate);
+    atomic_store(&v->changed, 1);
+    atomic_store(&v->on, enabled ? 1 : 0);
+}
+
+float ar_bridge_take_voice_level(ARBridge *b) {
+    // The audio thread may add a block between the two reads; irrelevant for a level display.
+    const double s = atomic_exchange(&b->voice.sumSquares, 0.0);
+    const int64_t n = atomic_exchange(&b->voice.sumFrames, 0);
+    return n > 0 ? (float)sqrt(s / (double)n) : 0.0f;
+}
+
+int64_t ar_bridge_copy_scope(const ARBridge *b, float *before, float *after, int frames) {
+    ARVoice *v = &((ARBridge *)b)->voice;
+    const int64_t pos = atomic_load_explicit(&v->scopePos, memory_order_acquire);
+    if (frames > 4096) frames = 4096;
+    for (int i = 0; i < frames; i++) {
+        const int64_t at = pos - frames + i;
+        before[i] = at < 0 ? 0.0f : atomic_load_explicit(&v->scopeBefore[at & (AR_V_SCOPE - 1)], memory_order_relaxed);
+        after[i] = at < 0 ? 0.0f : atomic_load_explicit(&v->scopeAfter[at & (AR_V_SCOPE - 1)], memory_order_relaxed);
+    }
+    return pos;
+}
+
+float ar_bridge_voice_backoff_db(const ARBridge *b) { return atomic_load(&((ARBridge *)b)->voice.backoffDB); }
 
 void ar_bridge_write(ARBridge *b, const float *const *dev, int devChannels, int frames, double hostTime) {
     if (frames <= 0) return;
@@ -397,8 +617,8 @@ void ar_bridge_read(ARBridge *b, float *const *busOut, int frames, double hostTi
             b->state = AR_RUNNING;
             b->filtered = b->target;
             // First lock: acquisition gear. After an underrun the drift estimate (integ) is still
-            // valid, so resume directly in the narrow tracking gear.
-            if (!b->everLocked) { b->runTime = 0; b->everLocked = 1; }
+            // valid, so resume directly in the narrow tracking gear - unless it was still being learned.
+            if (!b->everLocked || b->runTime < 2 * AR_ACQUIRE_TIME) { b->runTime = 0; b->everLocked = 1; }
             else if (b->runTime < AR_ACQUIRE_TIME + 4 * AR_GLIDE_TAU) b->runTime = AR_ACQUIRE_TIME + 4 * AR_GLIDE_TAU;
         } else {
             atomic_store_explicit(&b->readPos, r, memory_order_release);
@@ -424,15 +644,17 @@ void ar_bridge_read(ARBridge *b, float *const *busOut, int frames, double hostTi
         b->runTime += dt;
         double g = 0.0;
         if (b->runTime > AR_ACQUIRE_TIME) g = 1.0 - exp(-(b->runTime - AR_ACQUIRE_TIME) / AR_GLIDE_TAU);
-        b->omega = exp(log(AR_OMEGA_FAST) + g * (log(AR_OMEGA_SLOW) - log(AR_OMEGA_FAST)));
-        const double tau = AR_TAU_FAST + g * (AR_TAU_SLOW - AR_TAU_FAST);
+        b->omega = exp(log(b->cfg.acquireOmega) + g * (log(AR_OMEGA_SLOW) - log(b->cfg.acquireOmega)));
+        // Keep the filter well above the loop bandwidth, otherwise a fast lock rings.
+        const double tauFast = fmin(AR_TAU_FAST, 0.1 / b->cfg.acquireOmega);
+        const double tau = tauFast + g * (AR_TAU_SLOW - tauFast);
         const double a = 1.0 - exp(-dt / tau);
         b->filtered += a * (est - b->filtered);
     }
 
     double step = b->nominalStep;
     if (!b->cfg.lockedClocks) {
-        const double omega = b->omega > 0 ? b->omega : AR_OMEGA_FAST;
+        const double omega = b->omega > 0 ? b->omega : b->cfg.acquireOmega;
         const double plant = b->cfg.inRate;
         const double kp = 2.0 * AR_ZETA * omega / plant;
         const double ki = omega * omega / plant;
@@ -452,6 +674,7 @@ void ar_bridge_read(ARBridge *b, float *const *busOut, int frames, double hostTi
     if ((int64_t)need > avail) {
         // Underrun: output silence and re-prime (keep drift estimate in integ).
         atomic_fetch_add_explicit(&b->underruns, 1, memory_order_relaxed);
+        ar_bridge_adapt(b);
         b->state = AR_PRIMING;
         atomic_store_explicit(&b->readPos, r, memory_order_release);
         if (tone) ar_bridge_tone(b, busOut, frames); else ar_bridge_silence(b, busOut, frames);
@@ -468,6 +691,7 @@ void ar_bridge_read(ARBridge *b, float *const *busOut, int frames, double hostTi
         ar_resampler_commit_input(b->rs, need);
         ar_resampler_render(b->rs, busOut, frames, step);
     }
+    ar_voice_process(&b->voice, busOut, b->channels, frames);
     r += need;
     atomic_store_explicit(&b->readPos, r, memory_order_release);
     atomic_fetch_add_explicit(&b->framesRead, frames, memory_order_relaxed);
@@ -486,7 +710,8 @@ void ar_bridge_get_stats(const ARBridge *b, ARBridgeStats *s) {
     s->framesWritten = atomic_load_explicit(&m->framesWritten, memory_order_relaxed);
     s->framesRead = atomic_load_explicit(&m->framesRead, memory_order_relaxed);
     s->fillFrames = atomic_load_explicit(&m->statFill, memory_order_relaxed);
-    s->targetFillFrames = b->target;
+    s->targetFillFrames = atomic_load_explicit(&m->statTarget, memory_order_relaxed);
+    s->marginSeconds = atomic_load_explicit(&m->statMargin, memory_order_relaxed);
     s->correctionPPM = atomic_load_explicit(&m->statCorr, memory_order_relaxed);
     s->nominalStep = b->nominalStep;
     s->halfTaps = b->ht;
@@ -523,6 +748,20 @@ static double ar_smooth_time(ARTimeSmoother *sm, double now, const AudioTimeStam
     return hal + sm->avgOffset;
 }
 
+// Detects skipped IO cycles: the HAL sample time must advance by exactly the previous frame count.
+typedef struct {
+    double expected;
+    int init;
+    _Atomic int64_t count;
+} ARGlitchDetector;
+
+static void ar_glitch_check(ARGlitchDetector *g, const AudioTimeStamp *ts, UInt32 frames) {
+    if (!ts || !(ts->mFlags & kAudioTimeStampSampleTimeValid)) return;
+    if (g->init && fabs(ts->mSampleTime - g->expected) > 0.5) atomic_fetch_add_explicit(&g->count, 1, memory_order_relaxed);
+    g->expected = ts->mSampleTime + frames;
+    g->init = 1;
+}
+
 // ---------------------------------------------------------------------------
 // Input node
 // ---------------------------------------------------------------------------
@@ -540,6 +779,7 @@ struct ARInputNode {
     _Atomic int64_t errors;
     _Atomic int32_t lastError;
     ARTimeSmoother clock;
+    ARGlitchDetector glitches;
 };
 
 ARInputNode *ar_input_create(int deviceChannels, int maxFrames) {
@@ -588,6 +828,7 @@ static OSStatus ar_input_cb(void *refCon, AudioUnitRenderActionFlags *flags, con
     (void)ioData;
     ARInputNode *n = (ARInputNode *)refCon;
     const double now = ar_smooth_time(&n->clock, ar_host_time_seconds(), ts);
+    ar_glitch_check(&n->glitches, ts, frames);
     atomic_fetch_add_explicit(&n->callbacks, 1, memory_order_relaxed);
     if ((int)frames > n->maxFrames || !n->unit) {
         atomic_fetch_add_explicit(&n->errors, 1, memory_order_relaxed);
@@ -616,6 +857,7 @@ float ar_input_take_peak(ARInputNode *n, int ch) {
 int64_t ar_input_callback_count(const ARInputNode *n) { return atomic_load(&((ARInputNode *)n)->callbacks); }
 int64_t ar_input_error_count(const ARInputNode *n) { return atomic_load(&((ARInputNode *)n)->errors); }
 int32_t ar_input_last_error(const ARInputNode *n) { return atomic_load(&((ARInputNode *)n)->lastError); }
+int64_t ar_input_glitch_count(const ARInputNode *n) { return atomic_load(&((ARInputNode *)n)->glitches.count); }
 
 // ---------------------------------------------------------------------------
 // Output node
@@ -647,6 +889,7 @@ struct AROutputNode {
     _Atomic int tripped;
     double clipRun;  // seconds of continuous clipping (output thread)
     ARTimeSmoother clock;
+    ARGlitchDetector glitches;
 };
 
 AROutputNode *ar_output_create(int deviceChannels, int maxFrames, double sampleRate) {
@@ -759,6 +1002,7 @@ static OSStatus ar_output_cb(void *refCon, AudioUnitRenderActionFlags *flags, co
     (void)flags; (void)bus;
     AROutputNode *n = (AROutputNode *)refCon;
     const double now = ar_smooth_time(&n->clock, ar_host_time_seconds(), ts);
+    ar_glitch_check(&n->glitches, ts, frames);
     float *out[AR_MAX_DEVICE_CHANNELS];
     int nch = (int)ioData->mNumberBuffers;
     if (nch > AR_MAX_DEVICE_CHANNELS) nch = AR_MAX_DEVICE_CHANNELS;
@@ -776,6 +1020,7 @@ float ar_output_take_peak(AROutputNode *n, int ch) {
 int64_t ar_output_callback_count(const AROutputNode *n) { return atomic_load(&((AROutputNode *)n)->callbacks); }
 int64_t ar_output_error_count(const AROutputNode *n) { return atomic_load(&((AROutputNode *)n)->errors); }
 int64_t ar_output_nan_count(const AROutputNode *n) { return atomic_load(&((AROutputNode *)n)->nans); }
+int64_t ar_output_glitch_count(const AROutputNode *n) { return atomic_load(&((AROutputNode *)n)->glitches.count); }
 
 // ---------------------------------------------------------------------------
 // Tone generator
@@ -887,3 +1132,118 @@ static OSStatus ar_capture_cb(void *refCon, AudioUnitRenderActionFlags *flags, c
 AURenderCallback ar_capture_callback_ptr(void) { return ar_capture_cb; }
 int64_t ar_capture_frames(const ARCapture *c) { return atomic_load(&((ARCapture *)c)->frames); }
 const float *ar_capture_channel(const ARCapture *c, int ch) { return (ch >= 0 && ch < c->capChannels) ? c->data[ch] : NULL; }
+
+// ---------------------------------------------------------------------------
+// Round-trip probe
+// ---------------------------------------------------------------------------
+enum { AR_PROBE_IDLE = 0, AR_PROBE_ARMED, AR_PROBE_DONE };
+
+struct ARProbe {
+    AudioUnit inUnit;
+    int inChannels, inChannel, maxFrames;
+    double inRate, outRate;
+    float *tmpMem;
+    AudioBufferList *abl;
+    float *stimulus;
+    int stimulusFrames;
+    float *capture;
+    int captureFrames;
+    ARTimeSmoother inClock, outClock;
+    _Atomic int inState, outState;
+    int inPos, outPos;          // owned by the respective IO thread while armed
+    double captureTime, playTime;  // published by the DONE stores
+};
+
+ARProbe *ar_probe_create(int inDeviceChannels, int inChannel, double inRate, double outRate, int maxFrames,
+                         const float *stimulus, int stimulusFrames, int captureFrames) {
+    if (inDeviceChannels < 1 || inChannel < 0 || inChannel >= inDeviceChannels || inRate <= 0 || outRate <= 0) return NULL;
+    if (maxFrames < 1 || !stimulus || stimulusFrames < 1 || captureFrames < 1) return NULL;
+    ARProbe *p = calloc(1, sizeof *p);
+    p->inChannels = inDeviceChannels;
+    p->inChannel = inChannel;
+    p->inRate = inRate;
+    p->outRate = outRate;
+    p->maxFrames = maxFrames;
+    p->tmpMem = calloc((size_t)inDeviceChannels * (size_t)maxFrames, sizeof(float));
+    p->abl = calloc(1, offsetof(AudioBufferList, mBuffers) + sizeof(AudioBuffer) * (size_t)inDeviceChannels);
+    p->abl->mNumberBuffers = (UInt32)inDeviceChannels;
+    p->stimulus = malloc(sizeof(float) * (size_t)stimulusFrames);
+    memcpy(p->stimulus, stimulus, sizeof(float) * (size_t)stimulusFrames);
+    p->stimulusFrames = stimulusFrames;
+    p->capture = calloc((size_t)captureFrames * (size_t)inDeviceChannels, sizeof(float));
+    p->captureFrames = captureFrames;
+    return p;
+}
+
+void ar_probe_destroy(ARProbe *p) {
+    if (!p) return;
+    free(p->tmpMem);
+    free(p->abl);
+    free(p->stimulus);
+    free(p->capture);
+    free(p);
+}
+
+void ar_probe_set_input_unit(ARProbe *p, AudioUnit unit) { p->inUnit = unit; }
+
+void ar_probe_trigger(ARProbe *p) {
+    p->inPos = 0;
+    p->outPos = 0;
+    atomic_store(&p->inState, AR_PROBE_ARMED);
+    atomic_store(&p->outState, AR_PROBE_ARMED);
+}
+
+int ar_probe_done(const ARProbe *p) {
+    ARProbe *m = (ARProbe *)p;
+    return atomic_load(&m->inState) == AR_PROBE_DONE && atomic_load(&m->outState) == AR_PROBE_DONE;
+}
+int ar_probe_input_done(const ARProbe *p) { return atomic_load(&((ARProbe *)p)->inState) == AR_PROBE_DONE; }
+int ar_probe_output_done(const ARProbe *p) { return atomic_load(&((ARProbe *)p)->outState) == AR_PROBE_DONE; }
+const float *ar_probe_capture_channel(const ARProbe *p, int channel) { return p->capture + (size_t)channel * p->captureFrames; }
+const float *ar_probe_capture(const ARProbe *p) { return ar_probe_capture_channel(p, p->inChannel); }
+double ar_probe_capture_time(const ARProbe *p) { return p->captureTime; }
+double ar_probe_play_time(const ARProbe *p) { return p->playTime; }
+
+static OSStatus ar_probe_in_cb(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus,
+                               UInt32 frames, AudioBufferList *ioData) {
+    (void)ioData;
+    ARProbe *p = (ARProbe *)refCon;
+    const double now = ar_smooth_time(&p->inClock, ar_host_time_seconds(), ts);
+    if ((int)frames > p->maxFrames || !p->inUnit) return noErr;
+    for (int c = 0; c < p->inChannels; c++) {
+        p->abl->mBuffers[c].mNumberChannels = 1;
+        p->abl->mBuffers[c].mData = p->tmpMem + (size_t)c * p->maxFrames;
+        p->abl->mBuffers[c].mDataByteSize = (UInt32)(sizeof(float) * frames);
+    }
+    if (AudioUnitRender(p->inUnit, flags, ts, bus, frames, p->abl) != noErr) return noErr;
+    if (atomic_load_explicit(&p->inState, memory_order_acquire) != AR_PROBE_ARMED) return noErr;
+    // The newest frame of a block has age 0 at the callback (same convention as the bridge).
+    if (p->inPos == 0) p->captureTime = now - (double)frames / p->inRate;
+    int n = p->captureFrames - p->inPos;
+    if (n > (int)frames) n = (int)frames;
+    for (int c = 0; c < p->inChannels; c++)
+        memcpy(p->capture + (size_t)c * p->captureFrames + p->inPos, p->tmpMem + (size_t)c * p->maxFrames, sizeof(float) * (size_t)n);
+    p->inPos += n;
+    if (p->inPos >= p->captureFrames) atomic_store_explicit(&p->inState, AR_PROBE_DONE, memory_order_release);
+    return noErr;
+}
+
+static OSStatus ar_probe_out_cb(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus,
+                                UInt32 frames, AudioBufferList *ioData) {
+    (void)flags; (void)bus;
+    ARProbe *p = (ARProbe *)refCon;
+    const double now = ar_smooth_time(&p->outClock, ar_host_time_seconds(), ts);
+    for (UInt32 b = 0; b < ioData->mNumberBuffers; b++) memset(ioData->mBuffers[b].mData, 0, ioData->mBuffers[b].mDataByteSize);
+    if (atomic_load_explicit(&p->outState, memory_order_acquire) != AR_PROBE_ARMED) return noErr;
+    if (p->outPos == 0) p->playTime = now;
+    int n = p->stimulusFrames - p->outPos;
+    if (n > (int)frames) n = (int)frames;
+    for (UInt32 b = 0; b < ioData->mNumberBuffers && b < 2; b++)
+        memcpy(ioData->mBuffers[b].mData, p->stimulus + p->outPos, sizeof(float) * (size_t)n);
+    p->outPos += n;
+    if (p->outPos >= p->stimulusFrames) atomic_store_explicit(&p->outState, AR_PROBE_DONE, memory_order_release);
+    return noErr;
+}
+
+AURenderCallback ar_probe_input_callback_ptr(void) { return ar_probe_in_cb; }
+AURenderCallback ar_probe_output_callback_ptr(void) { return ar_probe_out_cb; }

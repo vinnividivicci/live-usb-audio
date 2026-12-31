@@ -162,11 +162,12 @@ struct MonitorCard: View {
                         row("Clock correction", s.bypass != 0 ? "none needed" : String(format: "%+.2f ppm", s.correctionPPM))
                         row("Latency: router", String(format: "%.2f ms", s.targetFillFrames / rt.inRate * 1000))
                         row("Latency: devices", String(format: "in %.2f ms + out %.2f ms (reported by drivers)", rt.inputDeviceLatency * 1000, rt.outputDeviceLatency * 1000))
-                        row("Latency: estimated total", String(format: "%.1f ms (not measured)", (rt.inputDeviceLatency + rt.outputDeviceLatency) * 1000 + s.targetFillFrames / rt.inRate * 1000))
+                        row("Latency: total in the Mac", String(format: "%.1f ms (calculated)", (rt.inputDeviceLatency + rt.outputDeviceLatency) * 1000 + s.targetFillFrames / rt.inRate * 1000))
                         row("Underruns / overruns", "\(s.underruns) / \(s.overruns)", warn: s.underruns + s.overruns > 0)
                         row("Resyncs", "\(s.resyncs)", warn: s.resyncs > 0)
                         if let h = st?.health {
                             row("IO callbacks", "in \(h.inputCallbacks) / out \(h.outputCallbacks)", warn: h.inputCallbacks == 0 || h.outputCallbacks == 0)
+                            row("Skipped device cycles", "in \(h.inputGlitches) / out \(h.outputGlitches)", warn: h.inputGlitches + h.outputGlitches > 0)
                             if h.inputErrors + h.outputErrors > 0 {
                                 row("IO errors", "in \(h.inputErrors) / out \(h.outputErrors)", warn: true)
                             }
@@ -214,12 +215,13 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
                 Text(model.settings.latencyMode.summary).font(.caption).foregroundStyle(.secondary)
                 Toggle("Set device buffer size for this mode", isOn: $model.settings.setDeviceBufferSize)
-                Text("Changes the IO buffer of the devices in use. Other apps using the same device are affected while Audio Router Lite runs.")
+                Text("Changes the IO buffer of the devices in use. macOS keeps this separate for each app, so the music player is not affected.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Sample rate") {
+                Toggle("Match input sample rate to output when possible", isOn: $model.settings.matchInputRate)
                 Toggle("Match output sample rate to input when possible", isOn: $model.settings.matchSampleRates)
-                Text("Off by default: switching a device's rate affects every app using it. When off, rates are converted with a high-quality resampler (measured THD+N below −110 dB).")
+                Text("Matching the output is off by default because it affects every app playing there. Rates that still differ are converted with a high-quality resampler (measured THD+N below −110 dB).")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Safety") {

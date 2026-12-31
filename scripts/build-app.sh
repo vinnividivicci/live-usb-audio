@@ -1,26 +1,30 @@
 #!/bin/bash
-# Builds "Audio Router Lite.app" into ./build using SwiftPM (works with Command Line Tools only; Xcode not required).
+# Builds "Live USB Audio.app" into ./build using SwiftPM (works with Command Line Tools only; Xcode not required).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-APP_NAME="Audio Router Lite"
+APP_NAME="Live USB Audio"
 EXEC="AudioRouterLite"
-VERSION="0.1.0"
+VERSION="0.2.0"
 OUT="build/${APP_NAME}.app"
 
 # Universal binary (Apple Silicon + Intel) by default. ARCHS="arm64" ./scripts/build-app.sh builds one slice only.
 ARCHS="${ARCHS:-arm64 x86_64}"
+SCRATCH="${SCRATCH:-.build}"
 SLICES=()
 for ARCH in $ARCHS; do
     echo "==> Compiling (release, $ARCH)"
-    swift build -c release --product "$EXEC" --triple "$ARCH-apple-macosx15.0"
-    SLICES+=("$(swift build -c release --triple "$ARCH-apple-macosx15.0" --show-bin-path)/$EXEC")
+    swift build -c release --scratch-path "$SCRATCH" --product "$EXEC" --triple "$ARCH-apple-macosx15.0"
+    SLICES+=("$(swift build -c release --scratch-path "$SCRATCH" --triple "$ARCH-apple-macosx15.0" --show-bin-path)/$EXEC")
 done
 
 echo "==> Assembling bundle"
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 lipo -create "${SLICES[@]}" -output "$OUT/Contents/MacOS/$EXEC"
+# Debug symbols contain the full paths of the build machine, including the user name.
+strip -S -x "$OUT/Contents/MacOS/$EXEC"
+if grep -aqF -e "$HOME" -e "$(pwd)" "$OUT/Contents/MacOS/$EXEC"; then echo "error: the app still contains local paths" >&2; exit 1; fi
 lipo -info "$OUT/Contents/MacOS/$EXEC"
 cp Assets/macOS/AppIcon.icns "$OUT/Contents/Resources/AppIcon.icns"
 
@@ -31,7 +35,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleName</key><string>${APP_NAME}</string>
     <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
-    <key>CFBundleIdentifier</key><string>io.github.rexcain.audiorouterlite</string>
+    <key>CFBundleIdentifier</key><string>io.github.live-usb-audio</string>
     <key>CFBundleExecutable</key><string>${EXEC}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
@@ -42,7 +46,9 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Audio Router Lite reads audio from the input devices you select in order to route it to an output device. Audio is never recorded or sent anywhere.</string>
+    <string>Live USB Audio sends the microphone you select to the TV or speakers you select. Audio is never recorded or sent anywhere.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Live USB Audio listens to the music playing on this Mac to find the song's key. The sound is never recorded or sent anywhere.</string>
 </dict>
 </plist>
 PLIST

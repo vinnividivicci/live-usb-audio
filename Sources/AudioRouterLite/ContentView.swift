@@ -2,6 +2,7 @@ import AudioRouterKit
 import SwiftUI
 
 enum SidebarItem: String, CaseIterable, Identifiable {
+    case karaoke = "Karaoke"
     case routing = "Routing"
     case devices = "Devices"
     case monitor = "Monitoring"
@@ -12,6 +13,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
+        case .karaoke: return "music.mic"
         case .routing: return "point.3.connected.trianglepath.dotted"
         case .devices: return "hifispeaker.2"
         case .monitor: return "waveform.path.ecg"
@@ -25,7 +27,7 @@ struct ContentView: View {
     @Environment(AppModel.self) private var model
     @State private var selection: SidebarItem?
 
-    init(initialSelection: SidebarItem = .routing) {
+    init(initialSelection: SidebarItem = .karaoke) {
         _selection = State(initialValue: initialSelection)
     }
 
@@ -39,7 +41,8 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 StatusBanner()
                 Group {
-                    switch selection ?? .routing {
+                    switch selection ?? .karaoke {
+                    case .karaoke: KaraokeView()
                     case .routing: RoutingView()
                     case .devices: DevicesView()
                     case .monitor: MonitorView()

@@ -1,6 +1,11 @@
-// ardiag — internal diagnostics for Audio Router Lite (not the product UI).
+// ardiag — command line tools for Live USB Audio.
 //
+//   ardiag live [--in <mic>] [--out <tv>] [--channel 1] [--mode fastest|low|balanced|stable] [--seconds N] [--muted]
+//   ardiag roundtrip [--in <mic>] [--out <tv>] [--channel 1] [--level 0.25]
+//   ardiag voice [--ear "MacBook Pro Microphone"] [--boost 30] [--buffer N] [--muted] [--dump f32]   real mic → speaker delay, heard by a second mic
+//   ardiag enginedelay --src "<loopback device 1>" --dst "<loopback device 2>" [--mode ...]
 //   ardiag list
+//   ardiag songkey [--seconds 30] [--dry]   key of the music playing on the Mac
 //   ardiag e2e --src "<loopback device 1>" --dst "<loopback device 2>" [--seconds 30] [--mode low|balanced|stable]
 //
 // e2e: plays a two-tone test signal (L 997 Hz, R 1499 Hz) into the *output* of --src, routes the
@@ -22,6 +27,164 @@ func findDevice(_ name: String, _ devices: [AudioDeviceInfo]) -> AudioDeviceInfo
     devices.first { $0.name == name || $0.uid == name } ?? devices.first { $0.name.localizedCaseInsensitiveContains(name) }
 }
 
+func latencyMode(default d: LatencyMode) -> LatencyMode {
+    switch arg("--mode") {
+    case "fastest": return .fastest
+    case "low": return .low
+    case "balanced": return .balanced
+    case "stable": return .stable
+    default: return d
+    }
+}
+
+/// --in/--out, or the USB mic and the TV.
+func liveDevices() -> (mic: AudioDeviceInfo, tv: AudioDeviceInfo, channel: Int)? {
+    let all = DeviceEnumerator.allDevices()
+    let defaultUID = all.first { $0.id == DeviceEnumerator.defaultDevice(input: false) }?.uid
+    let mic = arg("--in").map { findDevice($0, all.filter(\.hasInput)) } ?? KaraokeSetup.pickMic(all)
+    let tv = arg("--out").map { findDevice($0, all.filter(\.hasOutput)) } ?? KaraokeSetup.pickTV(all, defaultOutputUID: defaultUID)
+    guard let mic else { print("No USB microphone interface found (use --in <name>; see `ardiag list`)."); return nil }
+    guard let tv else { print("No HDMI/DisplayPort audio output found (use --out <name>; see `ardiag list`)."); return nil }
+    let ch = (Int(arg("--channel") ?? "1") ?? 1) - 1
+    guard ch >= 0, ch < mic.inputChannels else { print("\(mic.name) has \(mic.inputChannels) input(s)."); return nil }
+    return (mic, tv, ch)
+}
+
+/// Mic → TV without the app window. Runs until --seconds or Ctrl-C.
+func live() -> Int32 {
+    guard let d = liveDevices() else { return 2 }
+    var settings = EngineSettings()
+    settings.latencyMode = latencyMode(default: .fastest)
+    var route = Route(name: "live", input: DeviceRef(d.mic), output: DeviceRef(d.tv),
+                      crosspoints: KaraokeSetup.micCrosspoints(channel: d.channel, outputChannels: d.tv.outputChannels))
+    route.muted = CommandLine.arguments.contains("--muted")  // full audio path, silent output: safe near speakers
+    settings.bufferFramesOverride = arg("--buffer").flatMap(Int.init)
+    let engine = RoutingEngine()
+    let res = engine.start(routes: [route], settings: settings)
+    guard let rt = res.runtimes[route.id] else { print("Could not start: \(res.routeErrors.values.first ?? "unknown error")"); return 1 }
+    print("\(d.mic.name) input \(d.channel + 1) → \(d.tv.name), \(settings.latencyMode.rawValue), buffers \(rt.inBufferFrames)/\(rt.outBufferFrames) at \(Int(rt.inRate))/\(Int(rt.outRate)) Hz")
+    let t0 = Date(), seconds = arg("--seconds").flatMap(Double.init) ?? .infinity
+    var total: Int64 = 0
+    while Date().timeIntervalSince(t0) < seconds {
+        Thread.sleep(forTimeInterval: min(5, max(0.1, seconds - Date().timeIntervalSince(t0))))
+        guard let s = engine.stats(for: route.id), let h = engine.health(for: route.id) else { continue }
+        let router = s.targetFillFrames / rt.inRate
+        total = s.underruns + s.overruns + h.inputGlitches + h.outputGlitches
+        print(String(format: "%5.0f s  Mac delay %.2f ms (in %.2f + router %.2f + out %.2f)  underruns=%lld skipped in/out=%lld/%lld drift=%+.1f ppm peak=%.3f",
+                     Date().timeIntervalSince(t0), (rt.inputDeviceLatency + router + rt.outputDeviceLatency) * 1e3, rt.inputDeviceLatency * 1e3,
+                     router * 1e3, rt.outputDeviceLatency * 1e3, s.underruns, h.inputGlitches, h.outputGlitches, s.correctionPPM,
+                     engine.takeInputPeaks(device: rt.inputDevice.id).max() ?? 0))
+        fflush(stdout)
+        if h.inputCallbacks == 0 { print("No audio from the microphone. Is microphone access allowed for this terminal?"); return 1 }
+    }
+    return total == 0 ? 0 : 1
+}
+
+/// Chirps on the TV, heard by the mic: everything outside the router.
+func roundtrip() -> Int32 {
+    guard let d = liveDevices() else { return 2 }
+    let frames = latencyMode(default: .fastest).bufferFrames
+    DeviceEnumerator.setBufferFrameSize(d.mic.id, frames)
+    DeviceEnumerator.setBufferFrameSize(d.tv.id, frames)
+    print("Playing 5 chirps on \(d.tv.name), listening on \(d.mic.name) input \(d.channel + 1)…")
+    do {
+        let r = try RoundTripProbe.run(input: d.mic, channel: d.channel, output: d.tv, amplitude: Double(arg("--level") ?? "") ?? 0.25)
+        print(String(format: "Round trip outside the router: %.2f ms (heard %d/%d, spread %.2f ms)", r.seconds * 1e3, r.heard, r.shots, r.spread * 1e3))
+        return 0
+    } catch { print(error.localizedDescription); return 1 }
+}
+
+/// Plays a quiet tone, a stand-in for a voice when testing the setup on a virtual device: `tone --out NAME [--level 0.004] [--seconds 8]`.
+func toneOut() -> Int32 {
+    guard let out = findDevice(arg("--out") ?? "", DeviceEnumerator.allDevices().filter(\.hasOutput)) else { return 2 }
+    let freqs = [Double](repeating: 440, count: out.outputChannels)
+    guard let t = ar_tonegen_create(Int32(out.outputChannels), out.nominalSampleRate, freqs, Float(arg("--level") ?? "") ?? 0.004),
+          let u = try? HALUnit.make(device: out, input: false, channels: out.outputChannels, callback: ar_tonegen_callback_ptr(), refCon: UnsafeMutableRawPointer(t)) else { return 1 }
+    AudioOutputUnitStart(u)
+    Thread.sleep(forTimeInterval: Double(arg("--seconds") ?? "") ?? 8)
+    HALUnit.dispose(u)
+    return 0
+}
+
+/// The app's automatic sound check for one output: `check --out NAME --in NAME,NAME`.
+func soundCheck() -> Int32 {
+    let all = DeviceEnumerator.allDevices()
+    let mics = (arg("--in") ?? "").split(separator: ",").compactMap { findDevice(String($0), all.filter(\.hasInput)) }
+    guard let out = findDevice(arg("--out") ?? "", all.filter(\.hasOutput)), !mics.isEmpty else { print("check --out NAME --in NAME[,NAME]"); return 2 }
+    do {
+        let r = try SoundCheck.run(output: out, mics: mics.map { .init(device: $0) }, onShot: {
+            print("shot \($0.number): \($0.mic) \($0.delay.map { String(format: "%.2f ms", $0 * 1e3) } ?? "nothing")")
+        })
+        for m in mics {
+            if let h = r.hearing(m.uid) {
+                print(String(format: "%@ input %d: %.2f ms, heard %d, spread %.2f ms, speaker to mic %.1f dB", h.name, h.channel + 1, h.seconds * 1e3, h.heard, h.spread * 1e3, h.loopDB))
+            } else { print("\(m.name): not heard") }
+        }
+        return 0
+    } catch { print(error.localizedDescription); return 1 }
+}
+
+/// The delay a singer has, observed from outside: coded bursts on the TV → live mic → engine → TV again,
+/// heard by a second mic. See CodedProbe. --muted is the control: it must find nothing.
+func voice() -> Int32 {
+    guard let d = liveDevices() else { return 2 }
+    guard let ear = findDevice(arg("--ear") ?? "MacBook Pro Microphone", DeviceEnumerator.allDevices().filter(\.hasInput)), ear.id != d.mic.id else {
+        print("Second microphone not found (--ear <name>)."); return 2
+    }
+    var settings = EngineSettings()
+    settings.latencyMode = latencyMode(default: .fastest)
+    settings.bufferFramesOverride = arg("--buffer").flatMap(Int.init)
+    for id in [d.mic.id, d.tv.id, ear.id] { DeviceEnumerator.setBufferFrameSize(id, settings.bufferFrames) }
+    let boost = min(Double(arg("--boost") ?? "") ?? 30, 40), gain = Float(pow(10, boost / 20))
+    var route = Route(name: "voice", input: DeviceRef(d.mic), output: DeviceRef(d.tv),
+                      crosspoints: KaraokeSetup.micCrosspoints(channel: d.channel, outputChannels: d.tv.outputChannels))
+    route.muted = CommandLine.arguments.contains("--muted")
+    let engine = RoutingEngine()
+    defer { engine.stop() }
+    let res = engine.start(routes: [route], settings: settings)
+    guard let rt = res.runtimes[route.id] else { print(res.routeErrors.values.first ?? "engine did not start"); return 1 }
+    do {
+        let a = try CodedProbe.run(ear: ear, output: d.tv) { sign in
+            for i in route.crosspoints.indices { route.crosspoints[i].gain = sign * gain }
+            engine.applyLiveParameters(route)
+        }
+        let s = engine.stats(for: route.id)!, h = engine.health(for: route.id)!
+        print(String(format: "codes read %d/%d, prominence %.1f, router %.2f ms, buffers %d, dropouts %lld, mic peak %.4f, muted by protection: %@", a.codesRead,
+                     CodedProbe.signs.count, a.prominence, s.targetFillFrames / rt.inRate * 1e3, rt.outBufferFrames, s.underruns,
+                     engine.takeInputPeaks(device: rt.inputDevice.id).max() ?? 0, h.protectionTripped ? "yes" : "no"))
+        if let path = arg("--dump") { try a.response.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: URL(fileURLWithPath: path)) }
+        guard let delay = a.delay else { print("No sound that went through the app was found" + (a.candidate.map { String(format: " (strongest peak %.2f ms, too weak to trust alone).", $0 * 1e3) } ?? ".")); return 1 }
+        print(String(format: "Real mic → speaker delay: %.2f ms", delay * 1e3))
+        return 0
+    } catch { print(error.localizedDescription); return 1 }
+}
+
+
+/// Real delay of the engine through Core Audio: chirp into --src, routed to --dst, recorded from --dst,
+/// minus the same path without the engine on each device.
+func engineDelay() -> Int32 {
+    let all = DeviceEnumerator.allDevices()
+    guard let src = arg("--src").flatMap({ findDevice($0, all) }), let dst = arg("--dst").flatMap({ findDevice($0, all) }),
+          src.hasInput, src.hasOutput, dst.hasInput, dst.hasOutput else { print("usage: ardiag enginedelay --src <loopback> --dst <loopback> [--mode M]"); return 2 }
+    var settings = EngineSettings()
+    settings.latencyMode = latencyMode(default: .fastest)
+    let route = Route(name: "delay", input: DeviceRef(src), output: DeviceRef(dst), crosspoints: [Crosspoint(input: 0, output: 0)])
+    let engine = RoutingEngine()
+    guard let rt = engine.start(routes: [route], settings: settings).runtimes[route.id] else { print("engine did not start"); return 1 }
+    defer { engine.stop() }
+    do {
+        let through = try RoundTripProbe.run(input: dst, channel: 0, output: src, shots: 9)
+        let s = engine.stats(for: route.id)!, h = engine.health(for: route.id)!
+        engine.stop()
+        let a = try RoundTripProbe.run(input: src, channel: 0, output: src, shots: 9)
+        let b = try RoundTripProbe.run(input: dst, channel: 0, output: dst, shots: 9)
+        print(String(format: "%@: with engine %.2f ms (spread %.2f), device paths %.2f + %.2f ms → router adds %.2f ms (displayed %.2f ms); underruns=%lld skipped=%lld/%lld",
+                     settings.latencyMode.rawValue, through.seconds * 1e3, through.spread * 1e3, a.seconds * 1e3, b.seconds * 1e3,
+                     (through.seconds - a.seconds - b.seconds) * 1e3, s.targetFillFrames / rt.inRate * 1e3, s.underruns, h.inputGlitches, h.outputGlitches))
+        return 0
+    } catch { print(error.localizedDescription); return 1 }
+}
+
 func list() {
     for d in DeviceEnumerator.allDevices() {
         print("\(d.name)  [\(d.transport.rawValue)]  uid=\(d.uid)")
@@ -38,7 +201,7 @@ func e2e(externalRouter: Bool = false) -> Int32 {
         return 2
     }
     let seconds = Double(arg("--seconds") ?? "20") ?? 20
-    let mode: LatencyMode = { switch arg("--mode") { case "low": return .low; case "stable": return .stable; default: return .balanced } }()
+    let mode = latencyMode(default: .balanced)
     guard src.hasInput, src.hasOutput, dst.hasInput, dst.hasOutput, src.outputChannels >= 2, dst.inputChannels >= 2 else {
         print("Both devices must be loopback-capable (have inputs and outputs, ≥ 2 channels)."); return 2
     }
@@ -74,7 +237,7 @@ func e2e(externalRouter: Bool = false) -> Int32 {
     AudioOutputUnitStart(toneUnit)
     var inRate = src.nominalSampleRate
     if externalRouter {
-        print("Probe mode: routing must be done by Audio Router Lite (\(src.name) In 1/2 → \(dst.name) Out 1/2).")
+        print("Probe mode: routing must be done by the app (\(src.name) In 1/2 → \(dst.name) Out 1/2).")
     } else {
         let res = engine.start(routes: [route], settings: settings)
         for (_, e) in res.routeErrors { print("route error: \(e)") }
@@ -238,15 +401,39 @@ func level() -> Int32 {
 
 switch CommandLine.arguments.dropFirst().first {
 case "list": list()
+case "live": exit(live())
+case "check": exit(soundCheck())
+case "tone": exit(toneOut())
+case "roundtrip": exit(roundtrip())
+case "voice": exit(voice())
+case "enginedelay": exit(engineDelay())
 case "e2e": exit(e2e())
 case "probe": exit(e2e(externalRouter: true))
 case "hotplug": exit(hotplug())
 case "level": exit(level())
+case "songkey":
+    // --dry: only checks that macOS accepts the listener, without listening.
+    do {
+        let l = try SongListener()
+        let visible = DeviceEnumerator.allDevices().contains { $0.name.contains("song key") }
+        print("listener created, \(visible ? "WRONGLY shown" : "not shown") in the device list")
+        if !CommandLine.arguments.contains("--dry") {
+            try l.start { u in
+                switch u {
+                case .key(let k): print("key: \(k.name)")
+                case .hearing: print("hearing music")
+                case .silent: print("no sound (nothing playing, or not allowed)")
+                }
+            }
+            Thread.sleep(forTimeInterval: Double(arg("--seconds") ?? "30") ?? 30)
+        }
+        l.stop()
+    } catch { print("failed: \(error.localizedDescription)"); exit(1) }
 case "setrate":
     guard let n = arg("--dev"), let d = findDevice(n, DeviceEnumerator.allDevices()), let r = Double(arg("--rate") ?? "") else {
         print("usage: ardiag setrate --dev <device> --rate <Hz>"); exit(2)
     }
     print(DeviceEnumerator.setSampleRate(d.id, r) ? "\(d.name): now \(Int(r)) Hz" : "\(d.name): could not set \(Int(r)) Hz")
 default:
-    print("usage: ardiag list | ardiag level --dev <input> | ardiag e2e|probe --src <device> --dst <device> [--seconds N] [--mode low|balanced|stable]")
+    print("usage: ardiag live | ardiag roundtrip | ardiag enginedelay --src <device> --dst <device> | ardiag list | ardiag level --dev <input> | ardiag e2e|probe --src <device> --dst <device> [--seconds N] [--mode low|balanced|stable]")
 }

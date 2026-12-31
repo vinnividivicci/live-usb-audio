@@ -1,4 +1,5 @@
-// RouterCore — real-time audio core for Audio Router Lite.
+// RouterCore — real-time audio core of Live USB Audio.
+// Based on Audio Router Lite, Copyright (c) 2026 Rexcain, GPL-3.0-or-later. Modified 2026-12-30.
 //
 // Everything called from an audio IO thread in this module is real-time safe:
 // no allocation, no locks, no syscalls besides mach_absolute_time, no logging.
@@ -63,6 +64,13 @@ typedef struct {
     int lockedClocks;       // nonzero: both ends share one clock -> no drift correction
     double marginSeconds;   // jitter safety margin added to the buffer target
     double maxCorrectionPPM;
+    // Adaptive margin: start at marginSeconds and add adaptStepSeconds after each underrun,
+    // up to adaptMaxSeconds. 0 = fixed margin.
+    double adaptStepSeconds;
+    double adaptMaxSeconds;
+    // Drift loop bandwidth while locking (rad/s); 0 = default. Small buffers need a faster lock:
+    // the fill level sags by roughly drift * rate / (2 * bandwidth) before the drift is learned.
+    double acquireOmega;
 } ARBridgeConfig;
 
 typedef struct {
@@ -73,6 +81,7 @@ typedef struct {
     int64_t framesRead;
     double fillFrames;        // filtered fill estimate in input frames (incl. resampler lookahead)
     double targetFillFrames;
+    double marginSeconds;     // margin in effect (grows with adaptation)
     double correctionPPM;     // current drift correction
     double nominalStep;       // inRate / outRate
     int halfTaps;             // effective resampler half length (0 when bypassed)
@@ -95,6 +104,36 @@ void ar_bridge_reset_counters(ARBridge *b);
 /// Replace the bridge output with a 1 kHz sine at -20 dBFS (verification aid).
 void ar_bridge_set_test_tone(ARBridge *b, int enabled);
 
+// Voice effects (mono). `set` may be called from any thread while `process` runs.
+enum { AR_FX_NONE = 0, AR_FX_STUDIO, AR_FX_BALLAD, AR_FX_ECHO, AR_FX_DOUBLE, AR_FX_RADIO,
+       AR_FX_GENTLE, AR_FX_POPSTAR, AR_FX_HARMONY, AR_FX_CHIPMUNK, AR_FX_ROBOT };
+enum { AR_FX_ANY_NOTE = 0, AR_FX_MAJOR, AR_FX_MINOR };
+typedef struct ARVoiceFX ARVoiceFX;
+ARVoiceFX *ar_fx_create(double rate);
+void ar_fx_destroy(ARVoiceFX *f);
+/// strength 0...1; root 0 = C ... 11 = B.
+void ar_fx_set(ARVoiceFX *f, int effect, float strength, int root, int scale);
+void ar_fx_process(ARVoiceFX *f, float *x, int frames);
+/// Delay the current effect puts on the main voice, in seconds (average).
+float ar_fx_added_delay(const ARVoiceFX *f);
+/// Sung pitch in Hz while a pitch effect runs, 0 = none.
+float ar_fx_pitch(const ARVoiceFX *f);
+/// The effects unit inside a bridge's voice chain; runs only while the voice chain is on.
+ARVoiceFX *ar_bridge_fx(const ARBridge *b);
+
+// Voice chain (consumer side, adds no delay): rumble filter, noise reduction between phrases, boost,
+// compressor, limiter, and squeal control that turns the boost down when it hears feedback.
+/// gain = linear boost, gate = linear input level below which the mic is turned down 12 dB (0 = never).
+/// Changing the values clears the squeal control's reduction.
+void ar_bridge_set_voice(ARBridge *b, int enabled, float gain, float gate);
+/// RMS of the mic (after the rumble filter, before the boost) since the last call.
+float ar_bridge_take_voice_level(ARBridge *b);
+/// How much squeal control has turned the boost down, in dB (0 = not at all).
+float ar_bridge_voice_backoff_db(const ARBridge *b);
+/// Copies the newest `frames` (<= 4096) samples of the voice, before the boost and as sent out, for display.
+/// Returns the total number of samples written so far.
+int64_t ar_bridge_copy_scope(const ARBridge *b, float *before, float *after, int frames);
+
 // ---------------------------------------------------------------------------
 // Input node: one per input device (AUHAL input callback)
 // ---------------------------------------------------------------------------
@@ -111,6 +150,8 @@ float ar_input_take_peak(ARInputNode *n, int ch);
 int64_t ar_input_callback_count(const ARInputNode *n);
 int64_t ar_input_error_count(const ARInputNode *n);
 int32_t ar_input_last_error(const ARInputNode *n);
+/// Device cycles lost before reaching us (jumps in the HAL sample time).
+int64_t ar_input_glitch_count(const ARInputNode *n);
 
 // ---------------------------------------------------------------------------
 // Output node: one per output device (AUHAL render callback); mixes bridges.
@@ -132,6 +173,7 @@ float ar_output_take_peak(AROutputNode *n, int ch);
 int64_t ar_output_callback_count(const AROutputNode *n);
 int64_t ar_output_error_count(const AROutputNode *n);
 int64_t ar_output_nan_count(const AROutputNode *n);
+int64_t ar_output_glitch_count(const AROutputNode *n);
 
 // ---------------------------------------------------------------------------
 // Diagnostics helpers: tone generator (output) and capture (input).
@@ -152,6 +194,31 @@ void ar_capture_arm(ARCapture *c, int armed);
 AURenderCallback ar_capture_callback_ptr(void);
 int64_t ar_capture_frames(const ARCapture *c);
 const float *ar_capture_channel(const ARCapture *c, int ch);
+
+// ---------------------------------------------------------------------------
+// Round-trip probe: plays a stimulus on one device while recording another, both on the
+// host clock. Times use the same convention as the bridge fill estimate, so
+//   (arrival - playback start) + bridge target = delay a live signal really has.
+// ---------------------------------------------------------------------------
+typedef struct ARProbe ARProbe;
+ARProbe *ar_probe_create(int inDeviceChannels, int inChannel, double inRate, double outRate, int maxFrames,
+                         const float *stimulus, int stimulusFrames, int captureFrames);
+void ar_probe_destroy(ARProbe *p);
+void ar_probe_set_input_unit(ARProbe *p, AudioUnit unit);
+AURenderCallback ar_probe_input_callback_ptr(void);
+AURenderCallback ar_probe_output_callback_ptr(void);
+/// Start one shot. Call only when idle (after creation or when ar_probe_done returned 1).
+void ar_probe_trigger(ARProbe *p);
+int ar_probe_done(const ARProbe *p);
+/// The recording side alone (for probes that only listen).
+int ar_probe_input_done(const ARProbe *p);
+int ar_probe_output_done(const ARProbe *p);
+/// Valid when done: recording, host time of its first frame, host time playback of the stimulus began.
+const float *ar_probe_capture(const ARProbe *p);
+/// Same recording, any device channel.
+const float *ar_probe_capture_channel(const ARProbe *p, int channel);
+double ar_probe_capture_time(const ARProbe *p);
+double ar_probe_play_time(const ARProbe *p);
 
 #ifdef __cplusplus
 }

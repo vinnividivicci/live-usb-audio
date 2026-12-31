@@ -11,14 +11,24 @@ enum SnapshotRunner {
         return a[i + 1]
     }
 
+    /// `--snapshot-isolated`: test the setup on virtual devices without playing on any other output or changing the Mac's.
+    static var isolated: Bool { outputDir != nil && CommandLine.arguments.contains("--snapshot-isolated") }
+
+    private static var only: String? {
+        let a = CommandLine.arguments
+        return a.firstIndex(of: "--snapshot-only").flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil }
+    }
+
     static func run(model: AppModel) {
         guard let dir = outputDir else { return }
         let startFirst = CommandLine.arguments.contains("--snapshot-start")
         if startFirst { model.start() }
+        if CommandLine.arguments.contains("--snapshot-setup") { model.startSetup() }
         let a = CommandLine.arguments
         let delay = a.firstIndex(of: "--snapshot-delay").flatMap { $0 + 1 < a.count ? Double(a[$0 + 1]) : nil } ?? (startFirst ? 4 : 1)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            render(model: model, dir: dir, items: SidebarItem.allCases)
+            // `--snapshot-only setup` renders just the bare pages whose name starts with it.
+            if only != nil { renderBare(model: model, dir: dir) } else { render(model: model, dir: dir, items: SidebarItem.allCases) }
         }
     }
 
@@ -52,12 +62,16 @@ enum SnapshotRunner {
 
     /// Routing and Monitoring pages without the split view / toolbar chrome (which offscreen capture cannot always draw).
     private static func renderBare(model: AppModel, dir: String, pages: [(String, AnyView)]? = nil) {
-        let pages = pages ?? [("routing-bare", AnyView(RoutingView())), ("monitoring-bare", AnyView(MonitorView()))]
+        let pages = pages ?? [("karaoke-bare", AnyView(KaraokeView())), ("routing-bare", AnyView(RoutingView())), ("monitoring-bare", AnyView(MonitorView())),
+                              ("setup-checking", AnyView(SetupCard(step: .checking("TV")))), ("setup-singing", AnyView(SetupCard(step: .singing(0.4)))),
+                              ("setup-done", AnyView(SetupCard(step: .done(38)))), ("doctor-ask", AnyView(KaraokeView())),
+                              ("doctor-test", AnyView(KaraokeView())), ("doctor-done", AnyView(KaraokeView()))].filter { only == nil || $0.0.hasPrefix(only!) }
         guard let (name, view) = pages.first else {
             model.shutdown()
             NSApp.terminate(nil)
             return
         }
+        model.prepareSnapshot(name)
         let host = NSHostingView(rootView: view.environment(model).frame(width: 1060, height: 760)
             .background(Color(nsColor: .windowBackgroundColor)))
         host.frame = NSRect(x: 0, y: 0, width: 1060, height: 760)

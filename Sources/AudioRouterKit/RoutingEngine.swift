@@ -19,9 +19,10 @@ public struct RouteRuntime {
 
     public var needsResampling: Bool { !(lockedClocks && inRate == outRate) }
 
-    /// Capture side device latency: hardware + safety offset + one IO buffer (seconds).
+    /// Capture side device latency: hardware + safety offset (seconds).
+    /// The input IO buffer is not added here: the bridge fill target already contains it.
     public var inputDeviceLatency: Double {
-        Double(inputDevice.inputLatencyFrames + inputDevice.inputSafetyOffset + inBufferFrames) / inRate
+        Double(inputDevice.inputLatencyFrames + inputDevice.inputSafetyOffset) / inRate
     }
 
     /// Playback side device latency: hardware + safety offset + one IO buffer (seconds).
@@ -132,7 +133,18 @@ public final class RoutingEngine {
         // Device configuration (buffer size, optional rate matching).
         let usedIDs = Set(plans.flatMap { [$0.input.id, $0.output.id] })
         if settings.setDeviceBufferSize {
-            for id in usedIDs { DeviceEnumerator.setBufferFrameSize(id, settings.latencyMode.bufferFrames) }
+            for id in usedIDs { DeviceEnumerator.setBufferFrameSize(id, settings.bufferFrames) }
+        }
+        if settings.matchInputRate {
+            for i in plans.indices where plans[i].input.nominalSampleRate != plans[i].output.nominalSampleRate {
+                let (inp, rate) = (plans[i].input, plans[i].output.nominalSampleRate)
+                // Leave an input alone when it also feeds an output running at another rate.
+                let shared = plans.contains { $0.input.id == inp.id && $0.output.nominalSampleRate != rate }
+                if !shared, inp.availableSampleRates.contains(rate), DeviceEnumerator.setSampleRate(inp.id, rate) {
+                    if let d = DeviceEnumerator.info(for: inp.id) { plans[i].input = d }
+                    result.notes.append("Set “\(inp.name)” to \(Int(rate)) Hz to match “\(plans[i].output.name)”.")
+                }
+            }
         }
         if settings.matchSampleRates {
             for p in plans where p.input.nominalSampleRate != p.output.nominalSampleRate {
@@ -187,6 +199,9 @@ public final class RoutingEngine {
             cfg.lockedClocks = locked ? 1 : 0
             cfg.marginSeconds = settings.latencyMode.marginSeconds
             cfg.maxCorrectionPPM = 2000
+            cfg.adaptStepSeconds = settings.latencyMode.adaptStepSeconds
+            cfg.adaptMaxSeconds = settings.latencyMode.adaptMaxSeconds
+            cfg.acquireOmega = settings.latencyMode.acquireOmega
             let src = bus.map { Int32($0) }
             guard let bridge = src.withUnsafeBufferPointer({ ar_bridge_create(&cfg, $0.baseAddress) }) else {
                 result.routeErrors[p.route.id] = "Could not create bridge (sample rate \(cfg.inRate) → \(cfg.outRate))."
@@ -194,6 +209,7 @@ public final class RoutingEngine {
             }
             bridges.append(bridge)
             ar_bridge_set_test_tone(bridge, p.route.testTone ? 1 : 0)
+            Self.applyVoice(p.route, to: bridge)
             ar_input_add_bridge(inSide.node, bridge)
             let slot = ar_output_add_bridge(outSide.node, bridge, Int32(bus.count))
             var xpIDs: [(Int32, Crosspoint)] = []
@@ -288,7 +304,35 @@ public final class RoutingEngine {
             ar_output_set_xpoint_gain(out.node, id, g)
         }
         ar_bridge_set_test_tone(rt.bridge, route.testTone ? 1 : 0)
+        Self.applyVoice(route, to: rt.bridge)
     }
+
+    private static func applyVoice(_ route: Route, to bridge: OpaquePointer) {
+        guard let v = route.voice else { ar_bridge_set_voice(bridge, 0, 1, 0); return }
+        let slider = min(max(route.gainDB, Route.minGainDB), Route.maxGainDB)
+        ar_bridge_set_voice(bridge, 1, Float(pow(10, (v.boostDB + slider) / 20)), Float(pow(10, v.gateDB / 20)))
+        let e = route.effectSettings
+        ar_fx_set(ar_bridge_fx(bridge), Int32(e.effect.rawValue), Float(route.effectStrength), Int32(e.root), Int32(e.scale.rawValue))
+    }
+
+    /// Delay the voice effect adds, and the sung pitch in Hz while a pitch effect hears one.
+    public func effectState(route: UUID) -> (delay: Double, pitch: Double) {
+        guard let fx = runtimes[route].flatMap({ ar_bridge_fx($0.bridge) }) else { return (0, 0) }
+        return (Double(ar_fx_added_delay(fx)), Double(ar_fx_pitch(fx)))
+    }
+
+    /// Mic RMS before the boost since the last call (routes with `voice` only).
+    public func takeVoiceLevel(route: UUID) -> Float { runtimes[route].map { ar_bridge_take_voice_level($0.bridge) } ?? 0 }
+    /// The newest samples of the voice before the boost and as sent to the output; nil when nothing new arrived.
+    public func voiceScope(route: UUID, frames: Int, since: inout Int64) -> (before: [Float], after: [Float])? {
+        guard let b = runtimes[route]?.bridge else { return nil }
+        var x = [Float](repeating: 0, count: frames), y = x
+        let pos = ar_bridge_copy_scope(b, &x, &y, Int32(frames))
+        defer { since = pos }
+        return pos == since || pos == 0 ? nil : (x, y)
+    }
+    /// dB taken off the boost to stop squealing.
+    public func voiceBackoff(route: UUID) -> Double { runtimes[route].map { Double(ar_bridge_voice_backoff_db($0.bridge)) } ?? 0 }
 
     public func setFeedbackProtection(_ enabled: Bool) {
         for o in outputs.values { ar_output_set_protection(o.node, enabled ? 1 : 0) }
@@ -329,6 +373,9 @@ public final class RoutingEngine {
         public var lastInputError: OSStatus
         public var protectionTripped: Bool
         public var nanEvents: Int64
+        /// IO cycles the system skipped (overload), which the bridge cannot see.
+        public var inputGlitches: Int64
+        public var outputGlitches: Int64
     }
 
     public func health(for route: UUID) -> IOHealth? {
@@ -337,7 +384,8 @@ public final class RoutingEngine {
                         inputErrors: ar_input_error_count(i.node), outputErrors: ar_output_error_count(o.node),
                         lastInputError: ar_input_last_error(i.node),
                         protectionTripped: ar_output_protection_tripped(o.node) != 0,
-                        nanEvents: ar_output_nan_count(o.node))
+                        nanEvents: ar_output_nan_count(o.node),
+                        inputGlitches: ar_input_glitch_count(i.node), outputGlitches: ar_output_glitch_count(o.node))
     }
 
     public func resetProtection() {

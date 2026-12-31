@@ -52,6 +52,10 @@ public struct Route: Codable, Identifiable, Hashable, Sendable {
     public var muted: Bool = false
     public var mutedOutputChannels: Set<Int> = []
     public var testTone: Bool = false
+    /// Mic boost, set by the automatic setup (nil = plain route).
+    public var voice: VoiceSettings?
+    /// Karaoke effect; works on routes with `voice` (nil = default, Studio).
+    public var effects: EffectSettings?
 
     public init(name: String, input: DeviceRef? = nil, output: DeviceRef? = nil, crosspoints: [Crosspoint] = []) {
         self.name = name
@@ -66,6 +70,8 @@ public struct Route: Codable, Identifiable, Hashable, Sendable {
     /// Linear gain applied to a crosspoint (route gain, mutes, crosspoint gain).
     public func effectiveGain(_ xp: Crosspoint) -> Float {
         if muted || mutedOutputChannels.contains(xp.output) { return 0 }
+        // With a voice boost the slider works ahead of the limiter instead, so it can never distort.
+        if voice != nil { return xp.gain }
         let db = min(max(gainDB, Route.minGainDB), Route.maxGainDB)
         let g = db <= Route.minGainDB ? 0 : Float(pow(10.0, db / 20.0))
         return g * xp.gain
@@ -95,6 +101,7 @@ public struct Route: Codable, Identifiable, Hashable, Sendable {
 }
 
 public enum LatencyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case fastest = "Fastest"
     case low = "Low Latency"
     case balanced = "Balanced"
     case stable = "Stable"
@@ -103,21 +110,29 @@ public enum LatencyMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     /// Requested device IO buffer size.
     public var bufferFrames: Int {
-        switch self { case .low: return 64; case .balanced: return 256; case .stable: return 512 }
+        switch self { case .fastest: return 16; case .low: return 64; case .balanced: return 256; case .stable: return 512 }
     }
 
-    /// Additional jitter margin in the bridge buffer.
+    /// Additional jitter margin in the bridge buffer (starting value in `fastest`).
     public var marginSeconds: Double {
-        switch self { case .low: return 0.0015; case .balanced: return 0.004; case .stable: return 0.012 }
+        switch self { case .fastest: return 0.0005; case .low: return 0.0015; case .balanced: return 0.004; case .stable: return 0.012 }
     }
+
+    /// `fastest` starts with almost no margin and adds this much after each dropout, up to `adaptMaxSeconds`.
+    public var adaptStepSeconds: Double { self == .fastest ? 0.0005 : 0 }
+    public var adaptMaxSeconds: Double { self == .fastest ? 0.006 : 0 }
+
+    /// Drift loop bandwidth while locking (rad/s, 0 = engine default).
+    public var acquireOmega: Double { self == .fastest ? 1.0 : 0 }
 
     /// Resampler half filter length (only used when resampling is needed).
     public var halfTaps: Int {
-        switch self { case .low: return 32; case .balanced: return 64; case .stable: return 64 }
+        switch self { case .fastest: return 16; case .low: return 32; case .balanced: return 64; case .stable: return 64 }
     }
 
     public var summary: String {
         switch self {
+        case .fastest: return "16-frame device buffers, margin starts at 0.5 ms and grows only if the sound drops out"
         case .low: return "64-frame device buffers, 1.5 ms margin, shorter SRC filter"
         case .balanced: return "256-frame device buffers, 4 ms margin"
         case .stable: return "512-frame device buffers, 12 ms margin — most robust"
@@ -126,9 +141,15 @@ public enum LatencyMode: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 public struct EngineSettings: Codable, Hashable, Sendable {
-    public var latencyMode: LatencyMode = .balanced
+    public var latencyMode: LatencyMode = .fastest
     /// Change device IO buffer sizes to match the latency mode.
     public var setDeviceBufferSize: Bool = true
+    /// Overrides the mode's device buffer size (experiments).
+    public var bufferFramesOverride: Int?
+    public var bufferFrames: Int { bufferFramesOverride ?? latencyMode.bufferFrames }
+    /// Run the input device at the output's sample rate when it can (cheaper, shorter conversion).
+    /// The output is left alone because other apps play through it.
+    public var matchInputRate: Bool = true
     /// Try to switch the output device's sample rate to the input's (avoids SRC). Off by default:
     /// changing a device's rate affects every app using it.
     public var matchSampleRates: Bool = false
@@ -157,14 +178,17 @@ public struct SavedState: Codable, Sendable {
     public var settings: EngineSettings = EngineSettings()
     public var presets: [Preset] = []
     public var autoStart: Bool = false
+    public var setupDone: Bool?
 
     public init() {}
 }
 
 public enum Persistence {
     public static var directory: URL {
+        // Lets tests and screenshots run without touching the user's settings.
+        if let dir = ProcessInfo.processInfo.environment["LIVE_USB_AUDIO_STATE_DIR"] { return URL(fileURLWithPath: dir, isDirectory: true) }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("AudioRouterLite", isDirectory: true)
+        return base.appendingPathComponent("LiveUSBAudio", isDirectory: true)
     }
 
     public static var stateURL: URL { directory.appendingPathComponent("state.json") }
@@ -182,7 +206,7 @@ public enum Persistence {
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             try enc.encode(state).write(to: stateURL, options: .atomic)
         } catch {
-            NSLog("AudioRouterLite: failed to save state: \(error)")
+            NSLog("LiveUSBAudio: failed to save state: \(error)")
         }
     }
 }
