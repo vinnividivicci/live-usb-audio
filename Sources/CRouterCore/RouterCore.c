@@ -1,5 +1,5 @@
 // Based on Audio Router Lite, Copyright (c) 2026 Rexcain, GPL-3.0-or-later.
-// Modified 2026-12-30 for Live USB Audio: adaptive margin, skipped-cycle detection, round-trip probe.
+// Modified for Live USB Audio, 2026-12-30 and 2026-12-31: adaptive margin, skipped-cycle detection, round-trip probe, voice chain, effects.
 #include "RouterCore.h"
 
 #include <Accelerate/Accelerate.h>

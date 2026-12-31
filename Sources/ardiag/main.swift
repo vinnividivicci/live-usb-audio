@@ -1,3 +1,6 @@
+// Based on Audio Router Lite, Copyright (c) 2026 Rexcain, GPL-3.0-or-later.
+// Modified for Live USB Audio, 2026-12-30 and 2026-12-31.
+//
 // ardiag — command line tools for Live USB Audio.
 //
 //   ardiag live [--in <mic>] [--out <tv>] [--channel 1] [--mode fastest|low|balanced|stable] [--seconds N] [--muted]

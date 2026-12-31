@@ -1,3 +1,6 @@
+// Based on Audio Router Lite, Copyright (c) 2026 Rexcain, GPL-3.0-or-later.
+// Modified for Live USB Audio, 2026-12-30 and 2026-12-31.
+//
 // Self-contained test runner (the Command Line Tools toolchain cannot discover Swift Testing tests).
 // Run with:  swift run -c release RouterTests [filter]
 import Foundation

@@ -1,5 +1,5 @@
 // RouterCore — real-time audio core of Live USB Audio.
-// Based on Audio Router Lite, Copyright (c) 2026 Rexcain, GPL-3.0-or-later. Modified 2026-12-30.
+// Based on Audio Router Lite, Copyright (c) 2026 Rexcain, GPL-3.0-or-later. Modified for Live USB Audio, 2026-12-30 and 2026-12-31.
 //
 // Everything called from an audio IO thread in this module is real-time safe:
 // no allocation, no locks, no syscalls besides mach_absolute_time, no logging.

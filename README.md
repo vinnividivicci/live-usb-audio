@@ -72,4 +72,10 @@ Karaoke page and automatic device choice; voice boost, compressor, limiter, nois
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE). Original work Copyright © 2026 Rexcain. Anything released from this code must stay under the GPL, with its source available.
+Original work Copyright © 2026 Rexcain. Modifications Copyright © 2026 the Live USB Audio contributors.
+
+Live USB Audio is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License version 3 (or, at your option, any later version), as published by the Free Software Foundation. It is distributed WITHOUT ANY WARRANTY. See [LICENSE](LICENSE) for the full text. Anyone who gets the app must also be able to get its source.
+
+## Acknowledgements
+
+Based on [Audio Router Lite](https://github.com/Rexcain/audio-router-lite) by Rexcain. No third-party libraries are included. See [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) for the published methods behind the pitch, key and reverb code. Developed with the assistance of [Claude Code](https://claude.com/claude-code), Anthropic's AI coding tool.

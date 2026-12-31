@@ -1,3 +1,5 @@
+// Based on Audio Router Lite, Copyright (c) 2026 Rexcain, GPL-3.0-or-later.
+// Modified for Live USB Audio, 2026-12-30 and 2026-12-31.
 import AppKit
 import SwiftUI
 
@@ -24,6 +26,18 @@ enum SnapshotRunner {
         let startFirst = CommandLine.arguments.contains("--snapshot-start")
         if startFirst { model.start() }
         if CommandLine.arguments.contains("--snapshot-setup") { model.startSetup() }
+        if CommandLine.arguments.contains("--snapshot-about") {
+            About.show()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                for w in NSApp.windows where w is NSPanel {
+                    guard let v = w.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
+                    v.cacheDisplay(in: v.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("about.png"))
+                }
+                NSApp.terminate(nil)
+            }
+            return
+        }
         let a = CommandLine.arguments
         let delay = a.firstIndex(of: "--snapshot-delay").flatMap { $0 + 1 < a.count ? Double(a[$0 + 1]) : nil } ?? (startFirst ? 4 : 1)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
